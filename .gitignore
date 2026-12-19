@@ -1,0 +1,28 @@
+# Secrets & local config
+.env
+*.env
+!.env.example
+wazuh-install-files.tar
+wazuh-passwords.txt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Local databases
+*.db
+*.sqlite3
+
+# Node / React
+node_modules/
+dist/
+build/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,32 @@
+{
+  "predecoder": {"hostname": "victim-web", "program_name": "sshd-session", "timestamp": "Dec 18 22:47:59"},
+  "input": {"type": "log"},
+  "agent": {"ip": "10.0.2.15", "name": "victim-web", "id": "001"},
+  "manager": {"name": "synthetix-soc-server"},
+  "data": {"srcip": "192.168.56.1", "dstuser": "testuser", "srcport": "64760"},
+  "rule": {
+    "mail": true,
+    "level": 12,
+    "pci_dss": ["10.2.4", "10.2.5", "11.4"],
+    "hipaa": ["164.312.b"],
+    "tsc": ["CC6.1", "CC6.8", "CC7.2", "CC7.3"],
+    "description": "Multiple authentication failures followed by a success.",
+    "groups": ["syslog", "attacks"],
+    "nist_800_53": ["AU.14", "AC.7", "SI.4"],
+    "frequency": 2,
+    "gdpr": ["IV_35.7.d", "IV_32.2"],
+    "firedtimes": 1,
+    "mitre": {
+      "technique": ["Valid Accounts", "Brute Force"],
+      "id": ["T1078", "T1110"],
+      "tactic": ["Defense Evasion", "Persistence", "Privilege Escalation", "Initial Access", "Credential Access"]
+    },
+    "id": "40112",
+    "gpg13": ["7.1", "7.8"]
+  },
+  "location": "journald",
+  "decoder": {"parent": "sshd", "name": "sshd"},
+  "id": "1797634079.1220420",
+  "full_log": "Dec 18 22:47:59 victim-web sshd-session[3584]: Accepted password for testuser from 192.168.56.1 port 64760 ssh2",
+  "timestamp": "2026-12-18T22:47:59.607+0000"
+}

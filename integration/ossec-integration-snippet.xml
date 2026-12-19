@@ -1,0 +1,16 @@
+<!--
+  Add this block INSIDE the <ossec_config> ... </ossec_config> section of the
+  Wazuh MANAGER config: /var/ossec/etc/ossec.conf  (on synthetix-soc-server).
+
+  - name must start with "custom-" and match the files in /var/ossec/integrations/
+  - hook_url: the engine runs on the same server, so localhost (no firewall port needed)
+  - api_key: the same value as SYNTHETIX_INGEST_TOKEN in engine/.env
+  - level 5: forward every alert of level 5 and above (skips most noise such as AppArmor L3)
+-->
+<integration>
+  <name>custom-synthetix</name>
+  <hook_url>http://127.0.0.1:8000/api/v1/alerts</hook_url>
+  <api_key>REPLACE_WITH_YOUR_INGEST_TOKEN</api_key>
+  <level>5</level>
+  <alert_format>json</alert_format>
+</integration>

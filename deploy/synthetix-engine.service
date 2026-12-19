@@ -1,0 +1,16 @@
+[Unit]
+Description=Synthetix-SOC engine (FastAPI)
+After=network-online.target wazuh-manager.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=socadmin
+WorkingDirectory=/home/socadmin/synthetix-soc/engine
+EnvironmentFile=/home/socadmin/synthetix-soc/engine/.env
+ExecStart=/home/socadmin/synthetix-soc/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
