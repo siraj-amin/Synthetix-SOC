@@ -10,9 +10,22 @@ REPO_ROOT = ENGINE_DIR.parent
 SAMPLES = REPO_ROOT / "samples"
 sys.path.insert(0, str(ENGINE_DIR))
 
+from app.config import Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
 
 TOKEN = "test-token-123"
+
+
+def make_settings(tmp_path, **over):
+    base = dict(
+        database_url=f"sqlite:///{tmp_path / 'test.db'}", ingest_token=TOKEN,
+        llm_provider="template", llm_base_url="", llm_api_key="", llm_model="",
+        auto_investigate=False, response_executor="simulate", governance_zone=2,
+        protected_ips=("192.168.56.1",), protected_hosts=("synthetix-soc-server",),
+        auto_unblock_minutes=60, wazuh_api_url="", wazuh_api_user="", wazuh_api_password="",
+    )
+    base.update(over)
+    return Settings(**base)
 
 
 def load_sample(name: str) -> dict:

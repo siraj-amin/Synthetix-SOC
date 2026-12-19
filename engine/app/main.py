@@ -25,8 +25,12 @@ from app.config import get_settings
 from app.correlation import STAGE_LABELS, assign_alert, rebuild_all, severity_at_least, top_rules
 from app.db import make_session_factory
 from app.investigation import investigate
-from app.models import Alert, Incident
+from app.models import Action, AuditEntry, Alert, Incident
 from app.normalize import normalize_wazuh_alert
+from app.response import (
+    approve_action, expire_due_blocks, materialize_actions, reject_action,
+    rollback_action, verify_audit_chain,
+)
 
 log = logging.getLogger("synthetix.engine")
 
@@ -138,6 +142,7 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None,
         if should_investigate:
             try:
                 _store_investigation(incident, investigate(incident, settings))
+                materialize_actions(db, incident, settings)
             except Exception:  # noqa: BLE001 - ingestion must never fail because of investigation
                 log.exception("auto-investigation failed for incident %s", incident.id)
         db.commit()
@@ -232,6 +237,7 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None,
         if not inc:
             raise HTTPException(404, "Incident not found.")
         _store_investigation(inc, investigate(inc, settings))
+        materialize_actions(db, inc, settings)
         db.commit()
         return {
             "id": inc.id,
@@ -243,21 +249,83 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None,
             "model": inc.llm_model,
         }
 
+    def _action_dict(a: Action) -> dict[str, Any]:
+        return {
+            "id": a.id, "incident_id": a.incident_id, "action": a.action, "target": a.target,
+            "rationale": a.rationale, "risk": a.risk, "requires_approval": a.requires_approval,
+            "status": a.status, "policy_note": a.policy_note, "result": a.result,
+            "decided_by": a.decided_by, "created_at": a.created_at,
+            "executed_at": a.executed_at, "expires_at": a.expires_at,
+        }
+
+    _STATUS_RANK = {"pending": 0, "auto_executed": 1, "executed": 1, "failed": 2,
+                    "blocked_by_policy": 3, "rejected": 4, "rolled_back": 5}
+
     @app.get("/api/v1/actions")
-    def pending_actions(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
-        """Recommended actions from open, investigated incidents — feeds the Governance tab."""
-        out = []
-        stmt = select(Incident).where(Incident.status != "resolved", Incident.investigated_at.isnot(None))
-        for inc in db.scalars(stmt):
-            for a in (inc.recommended_actions or []):
-                out.append({
-                    "incident_id": inc.id,
-                    "incident_title": inc.title,
-                    "severity": inc.severity,
-                    **a,
-                })
-        out.sort(key=lambda a: (not a.get("requires_approval"), a.get("risk") != "high"))
-        return out
+    def list_actions(status: str | None = None, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+        """Response actions and their state — feeds the Governance tab."""
+        stmt = select(Action)
+        if status:
+            stmt = stmt.where(Action.status == status)
+        actions = list(db.scalars(stmt))
+        risk_rank = {"high": 0, "medium": 1, "low": 2}
+        actions.sort(key=lambda a: (_STATUS_RANK.get(a.status, 9), risk_rank.get(a.risk, 3), a.id))
+        return [_action_dict(a) for a in actions]
+
+    @app.post("/api/v1/actions/{action_id}/approve", dependencies=[Depends(require_token)])
+    def approve(action_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+        act = db.get(Action, action_id)
+        if not act:
+            raise HTTPException(404, "Action not found.")
+        try:
+            approve_action(db, act, settings, actor="operator")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        db.commit()
+        return _action_dict(act)
+
+    @app.post("/api/v1/actions/{action_id}/reject", dependencies=[Depends(require_token)])
+    def reject(action_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+        act = db.get(Action, action_id)
+        if not act:
+            raise HTTPException(404, "Action not found.")
+        try:
+            reject_action(db, act, actor="operator")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        db.commit()
+        return _action_dict(act)
+
+    @app.post("/api/v1/actions/{action_id}/rollback", dependencies=[Depends(require_token)])
+    def rollback(action_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+        act = db.get(Action, action_id)
+        if not act:
+            raise HTTPException(404, "Action not found.")
+        try:
+            rollback_action(db, act, settings, actor="operator")
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        db.commit()
+        return _action_dict(act)
+
+    @app.post("/api/v1/actions/expire", dependencies=[Depends(require_token)])
+    def expire_blocks(db: Session = Depends(get_db)) -> dict[str, int]:
+        n = expire_due_blocks(db, settings)
+        db.commit()
+        return {"auto_unblocked": n}
+
+    @app.get("/api/v1/audit")
+    def audit_log(limit: int = Query(100, ge=1, le=1000), db: Session = Depends(get_db)) -> dict[str, Any]:
+        entries = db.scalars(select(AuditEntry).order_by(AuditEntry.id.desc()).limit(limit)).all()
+        return {
+            "verified": verify_audit_chain(db),
+            "entries": [
+                {"id": e.id, "at": e.at, "event": e.event, "action_id": e.action_id,
+                 "incident_id": e.incident_id, "actor": e.actor, "detail": e.detail,
+                 "hash": e.entry_hash[:12]}
+                for e in entries
+            ],
+        }
 
     @app.patch("/api/v1/incidents/{incident_id}", dependencies=[Depends(require_token)])
     def update_incident(incident_id: int, body: IncidentUpdate, db: Session = Depends(get_db)) -> dict[str, Any]:

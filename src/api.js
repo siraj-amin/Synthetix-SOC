@@ -65,3 +65,24 @@ export async function fetchIncidentDetail(id) {
 export async function fetchActions() {
   return getJSON("/api/v1/actions");
 }
+
+export async function fetchAudit() {
+  return getJSON("/api/v1/audit");
+}
+
+// Operator token for privileged actions (approve/reject). Stored locally in the browser;
+// the dashboard is reached over the private SSH tunnel, never the public internet.
+const TOKEN_KEY = "synthetix_operator_token";
+export const getOperatorToken = () => localStorage.getItem(TOKEN_KEY) || "";
+export const setOperatorToken = (t) => localStorage.setItem(TOKEN_KEY, t || "");
+
+export async function actionDecision(actionId, verb) {
+  const token = getOperatorToken();
+  if (!token) throw new Error("no operator token set");
+  const r = await fetch(`${API_BASE}/api/v1/actions/${actionId}/${verb}`, {
+    method: "POST",
+    headers: { "X-Synthetix-Token": token, Accept: "application/json" },
+  });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}

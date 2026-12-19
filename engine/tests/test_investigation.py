@@ -6,20 +6,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import investigation as inv
-from app.config import Settings
 from app.main import create_app
-from tests.conftest import TOKEN
+from tests.conftest import TOKEN, make_settings
 from tests.test_incidents import lab_kill_chain, post_all, wazuh_alert
 
 HEADERS = {"X-Synthetix-Token": TOKEN}
 
 
 def _settings(tmp_path, **over):
-    base = dict(database_url=f"sqlite:///{tmp_path/'inv.db'}", ingest_token=TOKEN,
-                llm_provider="template", llm_base_url="", llm_api_key="", llm_model="",
-                auto_investigate=False)
-    base.update(over)
-    return Settings(**base)
+    return make_settings(tmp_path, **over)
 
 
 def test_extract_json_tolerates_prose_and_fences():

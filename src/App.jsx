@@ -1,5 +1,11 @@
 import { useState, useEffect } from "react";
-import { fetchDashboard, fetchIncidentDetail, fetchActions } from "./api";
+import { fetchDashboard, fetchIncidentDetail, fetchActions, fetchAudit,
+         actionDecision, getOperatorToken, setOperatorToken } from "./api";
+
+const ACTION_STATUS_COLOR = {
+  pending:"#F59E0B", executed:"#10B981", auto_executed:"#06B6D4", failed:"#EF4444",
+  blocked_by_policy:"#8B5CF6", rejected:"#5A6E8A", rolled_back:"#5A6E8A",
+};
 
 const ASSESSMENT_CONFIG = {
   true_positive:        { color:"#EF4444", label:"True Positive" },
@@ -136,6 +142,9 @@ export default function SynthetixSOC() {
   const [dataSource, setDataSource] = useState("demo");   // "demo" | "live"
   const [engineStats, setEngineStats] = useState(null);
   const [liveActions, setLiveActions] = useState(null);
+  const [audit, setAudit]           = useState(null);
+  const [opToken, setOpToken]       = useState(getOperatorToken());
+  const [actionMsg, setActionMsg]   = useState("");
   const [xaiDetail, setXaiDetail]   = useState(null);
   const [demoStats, setDemoStats]   = useState({ alerts:47, blocked:12, investigated:31, mttd:8.3 });
 
@@ -169,6 +178,7 @@ export default function SynthetixSOC() {
           setSelectedInc(prev => live.find(i => i.id === prev?.id) || live[0]);
         }
         try { setLiveActions(await fetchActions()); } catch { /* ignore */ }
+        try { setAudit(await fetchAudit()); } catch { /* ignore */ }
       } catch {
         /* engine unreachable (e.g. on Vercel) — stay on demo data */
       }
@@ -191,6 +201,19 @@ export default function SynthetixSOC() {
   }, [selectedInc]);
 
   const activeAgentIdx = agentTick % 4;
+
+  async function decide(actionId, verb) {
+    setActionMsg("");
+    try {
+      await actionDecision(actionId, verb);
+      setLiveActions(await fetchActions());
+      try { setAudit(await fetchAudit()); } catch { /* ignore */ }
+    } catch (e) {
+      setActionMsg(e.message === "no operator token set"
+        ? "Set the operator token first (below)."
+        : `Action failed: ${e.message}`);
+    }
+  }
 
   const statCards = dataSource === "live" && engineStats
     ? [
@@ -598,62 +621,94 @@ export default function SynthetixSOC() {
               <div style={{ background:"rgba(255,255,255,0.03)", border:"1px solid rgba(100,140,255,0.18)", borderRadius:10, padding:16 }}>
                 <div style={{ fontSize:10, color:"#8899CC", textTransform:"uppercase", letterSpacing:1, marginBottom:12 }}>Pending Human Approval</div>
                 {(() => {
-                  const liveQueue = dataSource === "live" && liveActions
-                    ? liveActions.filter(a => a.requires_approval)
-                    : null;
-                  if (liveQueue) {
-                    if (!liveQueue.length) return <div style={{ fontSize:12, color:"#5A6E8A" }}>No actions awaiting approval.</div>;
-                    return liveQueue.slice(0,8).map((item,i) => {
-                      const rc = RISK_COLOR[item.risk] || "#F59E0B";
-                      return (
-                        <div key={i} style={{ padding:"10px 12px", borderRadius:8, border:"1px solid rgba(245,158,11,0.3)", background:"rgba(245,158,11,0.07)", marginBottom:8, display:"flex", alignItems:"center", gap:12 }}>
-                          <div style={{ flex:1, minWidth:0 }}>
-                            <div style={{ fontSize:12, fontWeight:600, color:"#C8D8FF", marginBottom:2 }}>
-                              <span style={{ fontFamily:"monospace", color:rc }}>{item.action}</span> · {item.target}
-                            </div>
-                            <div style={{ fontSize:11, color:"#5A6E8A", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>INC-{String(item.incident_id).padStart(4,"0")} · {item.risk} risk</div>
-                          </div>
-                          <div style={{ display:"flex", gap:6 }}>
-                            <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(16,185,129,0.5)", background:"rgba(16,185,129,0.15)", color:"#6EE7B7", cursor:"pointer", fontFamily:"inherit" }}>Approve</button>
-                            <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(239,68,68,0.5)", background:"rgba(239,68,68,0.15)", color:"#FCA5A5", cursor:"pointer", fontFamily:"inherit" }}>Reject</button>
-                          </div>
+                  if (dataSource !== "live" || !liveActions) {
+                    return [
+                      { action:"Isolate ws-hr-11",    risk:34, type:"Host Isolation" },
+                      { action:"Block 192.168.1.45",  risk:22, type:"IP Block" },
+                    ].map((item,i) => (
+                      <div key={i} style={{ padding:"10px 12px", borderRadius:8, border:"1px solid rgba(245,158,11,0.3)", background:"rgba(245,158,11,0.07)", marginBottom:8, display:"flex", alignItems:"center", gap:12 }}>
+                        <div style={{ flex:1 }}>
+                          <div style={{ fontSize:12, fontWeight:600, color:"#C8D8FF", marginBottom:2 }}>{item.action}</div>
+                          <div style={{ fontSize:11, color:"#5A6E8A" }}>{item.type} · Risk {item.risk}/100</div>
                         </div>
-                      );
-                    });
+                        <div style={{ display:"flex", gap:6 }}>
+                          <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(16,185,129,0.5)", background:"rgba(16,185,129,0.15)", color:"#6EE7B7", cursor:"pointer", fontFamily:"inherit" }}>Approve</button>
+                          <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(239,68,68,0.5)", background:"rgba(239,68,68,0.15)", color:"#FCA5A5", cursor:"pointer", fontFamily:"inherit" }}>Reject</button>
+                        </div>
+                      </div>
+                    ));
                   }
-                  return [
-                    { action:"Isolate ws-hr-11",    risk:34, type:"Host Isolation" },
-                    { action:"Block 192.168.1.45",  risk:22, type:"IP Block" },
-                  ].map((item,i) => (
-                    <div key={i} style={{ padding:"10px 12px", borderRadius:8, border:"1px solid rgba(245,158,11,0.3)", background:"rgba(245,158,11,0.07)", marginBottom:8, display:"flex", alignItems:"center", gap:12 }}>
-                      <div style={{ flex:1 }}>
-                        <div style={{ fontSize:12, fontWeight:600, color:"#C8D8FF", marginBottom:2 }}>{item.action}</div>
-                        <div style={{ fontSize:11, color:"#5A6E8A" }}>{item.type} · Risk {item.risk}/100</div>
+                  const pending = liveActions.filter(a => a.status === "pending");
+                  return (
+                    <>
+                      {pending.length === 0 && <div style={{ fontSize:12, color:"#5A6E8A", marginBottom:10 }}>No actions awaiting approval.</div>}
+                      {pending.slice(0,8).map(item => {
+                        const rc = RISK_COLOR[item.risk] || "#F59E0B";
+                        return (
+                          <div key={item.id} style={{ padding:"10px 12px", borderRadius:8, border:"1px solid rgba(245,158,11,0.3)", background:"rgba(245,158,11,0.07)", marginBottom:8, display:"flex", alignItems:"center", gap:12 }}>
+                            <div style={{ flex:1, minWidth:0 }}>
+                              <div style={{ fontSize:12, fontWeight:600, color:"#C8D8FF", marginBottom:2 }}>
+                                <span style={{ fontFamily:"monospace", color:rc }}>{item.action}</span> · {item.target}
+                              </div>
+                              <div style={{ fontSize:11, color:"#5A6E8A", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>INC-{String(item.incident_id).padStart(4,"0")} · {item.risk} risk</div>
+                            </div>
+                            <div style={{ display:"flex", gap:6 }}>
+                              <button onClick={() => decide(item.id, "approve")} style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(16,185,129,0.5)", background:"rgba(16,185,129,0.15)", color:"#6EE7B7", cursor:"pointer", fontFamily:"inherit" }}>Approve</button>
+                              <button onClick={() => decide(item.id, "reject")} style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(239,68,68,0.5)", background:"rgba(239,68,68,0.15)", color:"#FCA5A5", cursor:"pointer", fontFamily:"inherit" }}>Reject</button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      {liveActions.filter(a => a.status === "blocked_by_policy").slice(0,4).map(item => (
+                        <div key={item.id} style={{ padding:"8px 12px", borderRadius:8, border:"1px solid rgba(139,92,246,0.3)", background:"rgba(139,92,246,0.07)", marginBottom:8 }}>
+                          <div style={{ fontSize:11, color:"#C4B5FD", fontWeight:600 }}>
+                            <i className="ti ti-shield-x" style={{ marginRight:4 }} />
+                            Guardrail blocked: <span style={{ fontFamily:"monospace" }}>{item.action}</span> · {item.target}
+                          </div>
+                          <div style={{ fontSize:10.5, color:"#7A90B8", marginTop:2, lineHeight:1.5 }}>{item.policy_note}</div>
+                        </div>
+                      ))}
+                      <div style={{ marginTop:10, display:"flex", gap:6, alignItems:"center" }}>
+                        <input type="password" placeholder="operator token" defaultValue={opToken}
+                          onChange={e => { setOpToken(e.target.value); setOperatorToken(e.target.value); }}
+                          style={{ flex:1, fontSize:11, padding:"5px 8px", borderRadius:6, background:"rgba(255,255,255,0.05)", border:"1px solid rgba(100,140,255,0.2)", color:"#C8D8FF", fontFamily:"monospace" }} />
+                        <span style={{ fontSize:10, color: opToken ? "#6EE7B7" : "#5A6E8A" }}>{opToken ? "set" : "needed to act"}</span>
                       </div>
-                      <div style={{ display:"flex", gap:6 }}>
-                        <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(16,185,129,0.5)", background:"rgba(16,185,129,0.15)", color:"#6EE7B7", cursor:"pointer", fontFamily:"inherit" }}>Approve</button>
-                        <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(239,68,68,0.5)", background:"rgba(239,68,68,0.15)", color:"#FCA5A5", cursor:"pointer", fontFamily:"inherit" }}>Reject</button>
-                      </div>
-                    </div>
-                  ));
+                      {actionMsg && <div style={{ fontSize:11, color:"#FCA5A5", marginTop:6 }}>{actionMsg}</div>}
+                    </>
+                  );
                 })()}
-                <div style={{ fontSize:10, color:"#5A6E8A", marginTop:6, fontStyle:"italic" }}>
-                  {dataSource === "live" ? "Recommended by the Investigation Agent. Execution by the Response Agent is a later phase." : "Wired to the Response Agent in a later phase."}
-                </div>
               </div>
               <div style={{ background:"rgba(255,255,255,0.03)", border:"1px solid rgba(100,140,255,0.18)", borderRadius:10, padding:16 }}>
-                <div style={{ fontSize:10, color:"#8899CC", textTransform:"uppercase", letterSpacing:1, marginBottom:12 }}>Audit Log (Immutable)</div>
-                {[
-                  { action:"Host ws-fin-27 isolated",      time:"14:32:07", hash:"a8f3c..." },
-                  { action:"IP 10.0.1.22 blocked",         time:"13:58:44", hash:"c7e1d..." },
-                  { action:"MFA enforced — srv-db-03",     time:"13:21:19", hash:"f2a9b..." },
-                  { action:"Session revoked — ws-dev-05",  time:"12:47:02", hash:"d4e8c..." },
-                ].map((log,i) => (
+                <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:12 }}>
+                  <span style={{ fontSize:10, color:"#8899CC", textTransform:"uppercase", letterSpacing:1 }}>Audit Log (Hash-Chained)</span>
+                  {dataSource === "live" && audit && (
+                    <span style={{ fontSize:10, padding:"2px 8px", borderRadius:8, fontWeight:700,
+                      background: audit.verified ? "rgba(16,185,129,0.15)" : "rgba(239,68,68,0.15)",
+                      border:`1px solid ${audit.verified ? "rgba(16,185,129,0.35)" : "rgba(239,68,68,0.35)"}`,
+                      color: audit.verified ? "#6EE7B7" : "#FCA5A5" }}>
+                      {audit.verified ? "✓ chain verified" : "✗ tampered"}
+                    </span>
+                  )}
+                </div>
+                {(dataSource === "live" && audit
+                  ? audit.entries.slice(0,10).map(e => ({
+                      action: `${e.event}${e.detail ? " — " + e.detail : ""}`,
+                      time: (e.at || "").slice(11,19),
+                      hash: e.hash,
+                    }))
+                  : [
+                      { action:"Host ws-fin-27 isolated",     time:"14:32:07", hash:"a8f3c..." },
+                      { action:"IP 10.0.1.22 blocked",        time:"13:58:44", hash:"c7e1d..." },
+                      { action:"MFA enforced — srv-db-03",    time:"13:21:19", hash:"f2a9b..." },
+                      { action:"Session revoked — ws-dev-05", time:"12:47:02", hash:"d4e8c..." },
+                    ]
+                ).map((log,i) => (
                   <div key={i} style={{ padding:"7px 0", borderBottom:"1px solid rgba(100,140,255,0.08)", display:"flex", alignItems:"center", gap:10, fontSize:11 }}>
-                    <i className="ti ti-lock" style={{ fontSize:13, color:"#4B6080" }} />
-                    <span style={{ flex:1, color:"#9DB0D8" }}>{log.action}</span>
-                    <span style={{ color:"#5A6E8A", fontFamily:"monospace", fontSize:10 }}>{log.hash}</span>
-                    <span style={{ color:"#4B6080" }}>{log.time}</span>
+                    <i className="ti ti-lock" style={{ fontSize:13, color:"#4B6080", flexShrink:0 }} />
+                    <span style={{ flex:1, color:"#9DB0D8", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{log.action}</span>
+                    <span style={{ color:"#5A6E8A", fontFamily:"monospace", fontSize:10, flexShrink:0 }}>{log.hash}</span>
+                    <span style={{ color:"#4B6080", flexShrink:0 }}>{log.time}</span>
                   </div>
                 ))}
               </div>

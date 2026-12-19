@@ -74,7 +74,10 @@ python ../scripts/send_sample.py --token dev-token
 | PATCH | `/api/v1/incidents/{id}` | Change status: `open` / `acknowledged` / `resolved` (token required) |
 | POST | `/api/v1/incidents/rebuild` | Re-correlate all stored alerts (token required) |
 | POST | `/api/v1/incidents/{id}/investigate` | Run the Investigation Agent on an incident (token required) |
-| GET | `/api/v1/actions` | Recommended response actions from open, investigated incidents (Governance feed) |
+| GET | `/api/v1/actions` | Response actions and their state (Governance feed) |
+| POST | `/api/v1/actions/{id}/approve` · `/reject` · `/rollback` | Act on a response action (token required) |
+| POST | `/api/v1/actions/expire` | Auto-unblock executed blocks past their expiry (token required) |
+| GET | `/api/v1/audit` | Hash-chained audit log with a `verified` flag |
 
 Categories assigned on ingest: `authentication`, `web`, `account_change`, `file_integrity`, `other`.
 
@@ -109,6 +112,26 @@ vocabulary (`block_ip`, `disable_user`, `remove_from_sudo`, `isolate_host`, `res
 risk level and an approval flag. Destructive actions always require approval; the LLM path validates and
 sanitises the model's output and falls back to the deterministic actions as a safety floor. With
 `SYNTHETIX_AUTO_INVESTIGATE=true`, high/critical incidents are investigated automatically on ingest.
+
+## Response Agent (v0.4)
+
+Turns recommended actions into guarded, approved, audited operations (`engine/app/response.py`,
+`engine/app/policy.py`). Each action is evaluated against the governance policy **before** anything runs:
+
+- **Guardrails (hard stops):** an action is *blocked* if it would block a protected IP (the admin/home IP)
+  or isolate the SOC server — autonomy can never lock the operator out. This is the direct fix for the lab
+  finding that the attacker's IP (`192.168.56.1`) is also the admin's.
+- **Governance zones:** zone 1 = all manual, zone 2 = low-risk auto / high-risk manual, zone 3 = mostly auto.
+  Disruptive actions always require human approval.
+- **Lifecycle:** `pending → approve → executed` (or `reject`), with `rollback` and an **auto-unblock** timer
+  for blocks (`SYNTHETIX_AUTO_UNBLOCK_MINUTES`).
+- **Executors (pluggable):** `simulate` (default — records what it would do, safe for the demo) or `wazuh`
+  (real Active Response via the Wazuh API, e.g. `firewall-drop`).
+- **Tamper-evident audit log:** every transition is appended to a SHA-256 **hash chain**; `GET /api/v1/audit`
+  reports `verified: true/false`, so any edit to history is detectable.
+
+The dashboard's Governance tab drives this live: approve/reject buttons (with an operator token), the
+guardrail-blocked actions, and the verified audit log.
 
 ## Security notes
 

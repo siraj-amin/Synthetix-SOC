@@ -88,3 +88,44 @@ class Incident(Base):
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
+class Action(Base):
+    """A recommended response action and its lifecycle (the Response Agent operates on these)."""
+
+    __tablename__ = "actions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    incident_id: Mapped[int] = mapped_column(ForeignKey("incidents.id"), index=True)
+    action: Mapped[str] = mapped_column(String(32), index=True)       # vocabulary (block_ip, ...)
+    target: Mapped[str | None] = mapped_column(String(256))
+    rationale: Mapped[str | None] = mapped_column(Text)
+    risk: Mapped[str] = mapped_column(String(8), default="medium")
+    requires_approval: Mapped[bool] = mapped_column(default=True)
+
+    # pending | auto_executed | executed | rejected | failed | rolled_back | blocked_by_policy
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    policy_note: Mapped[str | None] = mapped_column(Text)             # why blocked / auto / manual
+    result: Mapped[str | None] = mapped_column(Text)
+    decided_by: Mapped[str | None] = mapped_column(String(64))
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class AuditEntry(Base):
+    """Append-only, hash-chained audit log: each entry hashes the previous one, so any
+    tampering with history is detectable (tamper-evident)."""
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, index=True)
+    action_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    incident_id: Mapped[int | None] = mapped_column(Integer, index=True)
+    event: Mapped[str] = mapped_column(String(32))                    # recommended|approved|executed|...
+    actor: Mapped[str | None] = mapped_column(String(64))
+    detail: Mapped[str | None] = mapped_column(Text)
+    prev_hash: Mapped[str] = mapped_column(String(64))
+    entry_hash: Mapped[str] = mapped_column(String(64), index=True)
