@@ -1,0 +1,279 @@
+"""Incident Builder: groups related alerts into incidents and scores them.
+
+This is the deterministic first layer of the Investigation pipeline:
+  * correlation  - same attacker IP against the same host within a time window is one incident;
+                   host-local events with no IP (new accounts, file changes) join the active
+                   incident on that host, because in practice they are the attacker's next steps
+  * kill chain   - each alert is mapped to an attack stage (recon -> ... -> impact)
+  * risk score   - 0-100, with written reasons so every score can be explained (XAI)
+  * narrative    - a plain-English title and summary
+
+The LLM Investigation Agent (later phase) builds on top of these incidents.
+"""
+
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import Alert, Incident
+
+DEFAULT_WINDOW = timedelta(minutes=30)
+
+STAGE_ORDER = [
+    "reconnaissance",
+    "credential_access",
+    "exploitation",
+    "initial_access",
+    "privilege_escalation",
+    "persistence",
+    "impact",
+]
+STAGE_LABELS = {
+    "reconnaissance": "Reconnaissance",
+    "credential_access": "Credential access",
+    "exploitation": "Exploitation",
+    "initial_access": "Initial access",
+    "privilege_escalation": "Privilege escalation",
+    "persistence": "Persistence",
+    "impact": "Impact",
+}
+
+AUTH_SUCCESS_AFTER_FAILURES = {"40112"}
+WEB_ATTACK_SUCCESS = {"31106"}
+SUDO_GROUP_ADD = {"2947"}
+ACCOUNT_CREATED = {"5901", "5902"}
+
+SEVERITY_ORDER = ["low", "medium", "high", "critical"]
+
+
+def _utc(dt: datetime | None) -> datetime | None:
+    """SQLite returns naive datetimes; we always store UTC, so treat naive as UTC."""
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _alert_time(a: Alert) -> datetime:
+    return _utc(a.timestamp) or _utc(a.received_at) or datetime.now(timezone.utc)
+
+
+# --------------------------------------------------------------------------- classification
+
+def classify_stages(a: Alert) -> set[str]:
+    """Map one alert to zero or more kill-chain stages."""
+    rule = a.rule_id or ""
+    groups = {g.lower() for g in (a.rule_groups or [])}
+    desc = (a.rule_description or "").lower()
+
+    if a.category == "web":
+        if rule in WEB_ATTACK_SUCCESS:
+            return {"exploitation", "initial_access"}
+        if groups & {"attack", "sql_injection", "xss"} or "attack" in desc or "injection" in desc:
+            return {"exploitation"}
+        return {"reconnaissance"}
+
+    if a.category == "authentication":
+        if rule in AUTH_SUCCESS_AFTER_FAILURES:
+            return {"credential_access", "initial_access"}
+        if "success" in desc or "accepted" in desc or "authentication_success" in groups:
+            return {"initial_access"}
+        return {"credential_access"}
+
+    if a.category == "account_change":
+        if rule in SUDO_GROUP_ADD or "sudo" in desc:
+            return {"privilege_escalation", "persistence"}
+        return {"persistence"}
+
+    if a.category == "file_integrity":
+        return {"impact"}
+
+    return set()
+
+
+# --------------------------------------------------------------------------- correlation
+
+def _find_incident(db: Session, a: Alert, window: timedelta) -> Incident | None:
+    ts = _alert_time(a)
+    candidates = db.scalars(
+        select(Incident)
+        .where(Incident.agent_name == a.agent_name, Incident.status != "resolved")
+        .order_by(Incident.last_seen.desc())
+    ).all()
+    for inc in candidates:
+        first, last = _utc(inc.first_seen), _utc(inc.last_seen)
+        if first is None or last is None:
+            continue
+        in_window = (first - window) <= ts <= (last + window)
+        if not in_window:
+            continue
+        if a.src_ip:
+            if inc.src_ip == a.src_ip:
+                return inc
+        else:
+            return inc  # host-local event: join the most recent active incident on this host
+    return None
+
+
+def _starts_incident(a: Alert) -> bool:
+    """Low-value uncategorised alerts may join an incident but never open one on their own."""
+    return not (a.category == "other" and a.rule_level < 7)
+
+
+def assign_alert(db: Session, a: Alert, window: timedelta = DEFAULT_WINDOW) -> Incident | None:
+    inc = _find_incident(db, a, window)
+    if inc is None:
+        if not _starts_incident(a):
+            return None
+        inc = Incident(agent_name=a.agent_name, src_ip=a.src_ip, status="open")
+        db.add(inc)
+        db.flush()  # get inc.id
+    a.incident_id = inc.id
+    db.flush()
+    recompute_incident(db, inc)
+    return inc
+
+
+def rebuild_all(db: Session, window: timedelta = DEFAULT_WINDOW) -> int:
+    """Re-correlate every stored alert from scratch (e.g. after changing the rules)."""
+    for a in db.scalars(select(Alert)):
+        a.incident_id = None
+    db.flush()
+    for inc in db.scalars(select(Incident)):
+        db.delete(inc)
+    db.flush()
+    alerts = sorted(db.scalars(select(Alert)).all(), key=lambda x: (_alert_time(x), x.id))
+    for a in alerts:
+        assign_alert(db, a, window)
+    db.commit()
+    return len(db.scalars(select(Incident)).all())
+
+
+# --------------------------------------------------------------------------- scoring & narrative
+
+def _severity(score: float) -> str:
+    if score >= 85:
+        return "critical"
+    if score >= 65:
+        return "high"
+    if score >= 40:
+        return "medium"
+    return "low"
+
+
+def score_incident(max_level: int, stages: list[str], flags: set[str], alert_count: int) -> tuple[float, list[str]]:
+    reasons: list[str] = []
+    score = max_level * 5.0
+    reasons.append(f"Highest Wazuh rule level {max_level} (+{max_level * 5})")
+    if "successful_access" in flags:
+        score += 15
+        reasons.append("Attacker obtained access: login or exploit succeeded (+15)")
+    if "persistence" in flags:
+        score += 15
+        reasons.append("New account or group created after the attack began (+15)")
+    if "privilege_escalation" in flags:
+        score += 10
+        reasons.append("Account added to an administrator (sudo) group (+10)")
+    if "web_content_modified" in flags:
+        score += 10
+        reasons.append("Public web content was modified (+10)")
+    elif "impact" in stages:
+        score += 5
+        reasons.append("Monitored file was modified (+5)")
+    if len(stages) > 1:
+        bonus = 5 * (len(stages) - 1)
+        score += bonus
+        reasons.append(f"Multi-stage attack across {len(stages)} kill-chain stages (+{bonus})")
+    volume = min(5, alert_count // 10)
+    if volume:
+        score += volume
+        reasons.append(f"High alert volume: {alert_count} alerts (+{volume})")
+    return min(100.0, score), reasons
+
+
+def _title(agent: str | None, src_ip: str | None, stages: list[str], flags: set[str]) -> str:
+    if "credential_access" in stages and "successful_access" in flags and "exploitation" not in stages:
+        main = "Brute-force login succeeded"
+    elif "exploitation" in stages and "successful_access" in flags:
+        main = "Web exploitation succeeded"
+    elif "exploitation" in stages:
+        main = "Web attack attempts"
+    elif "credential_access" in stages:
+        main = "Password-guessing attack"
+    elif "reconnaissance" in stages:
+        main = "Reconnaissance / web scanning"
+    elif "persistence" in stages:
+        main = "Suspicious account changes"
+    elif "impact" in stages:
+        main = "File integrity violation"
+    else:
+        main = "Suspicious activity"
+
+    extras = []
+    if "persistence" in stages and main != "Suspicious account changes":
+        extras.append("backdoor account created" if "privilege_escalation" in flags else "new account created")
+    if "web_content_modified" in flags and main != "File integrity violation":
+        extras.append("web content modified")
+    title = main + (", " + ", ".join(extras) if extras else "")
+    where = f" on {agent}" if agent else ""
+    origin = f" from {src_ip}" if src_ip else ""
+    return f"{title}{where}{origin}"
+
+
+def recompute_incident(db: Session, inc: Incident) -> None:
+    alerts = sorted(
+        db.scalars(select(Alert).where(Alert.incident_id == inc.id)).all(),
+        key=lambda x: (_alert_time(x), x.id),
+    )
+    if not alerts:
+        return
+
+    stage_first_seen: dict[str, datetime] = {}
+    flags: set[str] = set()
+    for a in alerts:
+        for st in classify_stages(a):
+            stage_first_seen.setdefault(st, _alert_time(a))
+        if a.rule_id in AUTH_SUCCESS_AFTER_FAILURES or a.rule_id in WEB_ATTACK_SUCCESS:
+            flags.add("successful_access")
+        if a.category == "account_change":
+            flags.add("persistence")
+            if a.rule_id in SUDO_GROUP_ADD or "sudo" in (a.rule_description or "").lower():
+                flags.add("privilege_escalation")
+        if a.category == "file_integrity" and (a.fim_path or "").startswith("/var/www"):
+            flags.add("web_content_modified")
+
+    # kill-chain order, ties broken by when each stage first appeared
+    stages = sorted(stage_first_seen, key=lambda s: (STAGE_ORDER.index(s), stage_first_seen[s]))
+
+    inc.first_seen = _alert_time(alerts[0])
+    inc.last_seen = _alert_time(alerts[-1])
+    inc.alert_count = len(alerts)
+    inc.max_level = max(a.rule_level for a in alerts)
+    inc.stages = stages
+    inc.categories = sorted({a.category for a in alerts})
+    inc.mitre_ids = sorted({m for a in alerts for m in (a.mitre_ids or [])})
+    inc.users = sorted({a.dst_user for a in alerts if a.dst_user})
+    inc.flags = sorted(flags)
+    inc.risk_score, inc.score_reasons = score_incident(inc.max_level, stages, flags, len(alerts))
+    inc.severity = _severity(inc.risk_score)
+    inc.title = _title(inc.agent_name, inc.src_ip, stages, flags)
+    inc.summary = _summary(inc, alerts)
+
+
+def _summary(inc: Incident, alerts: list[Alert]) -> str:
+    span = f"{inc.first_seen:%Y-%m-%d %H:%M}–{inc.last_seen:%H:%M} UTC"
+    chain = " → ".join(STAGE_LABELS[s] for s in inc.stages) or "unclassified"
+    key = Counter((a.rule_id, a.rule_description, a.rule_level) for a in alerts)
+    top = sorted(key.items(), key=lambda kv: (-kv[0][2], -kv[1]))[:4]
+    events = "; ".join(f"{desc} ×{n} (rule {rid}, L{lvl})" for (rid, desc, lvl), n in top)
+    who = f" Accounts involved: {', '.join(inc.users)}." if inc.users else ""
+    src = f" from {inc.src_ip}" if inc.src_ip else ""
+    return (
+        f"{inc.alert_count} related alerts{src} against {inc.agent_name} ({span}). "
+        f"Attack progression: {chain}. Key events: {events}.{who}"
+    )
+
+
+def severity_at_least(severity: str, minimum: str) -> bool:
+    return SEVERITY_ORDER.index(severity) >= SEVERITY_ORDER.index(minimum)

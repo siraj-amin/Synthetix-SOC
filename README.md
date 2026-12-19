@@ -68,9 +68,28 @@ python ../scripts/send_sample.py --token dev-token
 | POST | `/api/v1/alerts` | Ingest one Wazuh alert (header `X-Synthetix-Token` required) |
 | GET | `/api/v1/alerts` | List alerts. Filters: `min_level`, `agent`, `category`, `src_ip`, `limit` |
 | GET | `/api/v1/alerts/{id}` | One alert in full, including the original Wazuh JSON |
-| GET | `/api/v1/stats` | Counts by category and severity, top source IPs |
+| GET | `/api/v1/stats` | Alert counts, top source IPs, incident counts and the **alerts-per-incident** (alert fatigue) metric |
+| GET | `/api/v1/incidents` | Incidents, highest risk first. Filters: `status`, `min_severity` (low/medium/high/critical) |
+| GET | `/api/v1/incidents/{id}` | One incident: title, summary, kill-chain stages, risk score **with reasons**, rule breakdown, alerts |
+| PATCH | `/api/v1/incidents/{id}` | Change status: `open` / `acknowledged` / `resolved` (token required) |
+| POST | `/api/v1/incidents/rebuild` | Re-correlate all stored alerts (token required) |
 
 Categories assigned on ingest: `authentication`, `web`, `account_change`, `file_integrity`, `other`.
+
+## Incident Builder (v0.2)
+
+Every ingested alert is attached to an incident (`engine/app/correlation.py`):
+
+- **Correlation:** same source IP against the same host within 30 minutes = one incident. Host-local events with no IP
+  (new accounts, file changes) join the active incident on that host. Low-level uncategorised noise never opens an incident.
+- **Kill chain:** each alert maps to a stage: Reconnaissance → Credential access → Exploitation → Initial access →
+  Privilege escalation → Persistence → Impact.
+- **Risk score (0–100) with reasons:** highest Wazuh level ×5, plus successful access +15, persistence +15, sudo group +10,
+  web content modified +10, multi-stage +5 per extra stage, volume up to +5. Bands: ≥85 critical, ≥65 high, ≥40 medium.
+- **Narrative:** a deterministic title and summary. The LLM Investigation Agent will extend these later.
+
+Lab result: the 19 Dec attack (recon → SQLi → brute force → backdoor sudo account → defacement) is **one critical
+incident (score 100)** instead of dozens of separate Wazuh alerts.
 
 ## Security notes
 

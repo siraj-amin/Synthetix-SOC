@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, Integer, String, Text
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -46,3 +46,35 @@ class Alert(Base):
     fim_diff: Mapped[str | None] = mapped_column(Text)
 
     raw: Mapped[dict] = mapped_column(JSON)
+
+    incident_id: Mapped[int | None] = mapped_column(ForeignKey("incidents.id"), index=True, nullable=True)
+
+
+class Incident(Base):
+    """A group of related alerts: same attacker (or same host, for local events) within a time window."""
+
+    __tablename__ = "incidents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    agent_name: Mapped[str | None] = mapped_column(String(128), index=True)
+    src_ip: Mapped[str | None] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)  # open|acknowledged|resolved
+
+    first_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    alert_count: Mapped[int] = mapped_column(Integer, default=0)
+    max_level: Mapped[int] = mapped_column(Integer, default=0)
+
+    risk_score: Mapped[float] = mapped_column(Float, default=0.0)
+    severity: Mapped[str] = mapped_column(String(16), default="low", index=True)
+    stages: Mapped[list] = mapped_column(JSON, default=list)        # kill-chain stages in order seen
+    categories: Mapped[list] = mapped_column(JSON, default=list)
+    mitre_ids: Mapped[list] = mapped_column(JSON, default=list)
+    users: Mapped[list] = mapped_column(JSON, default=list)
+    flags: Mapped[list] = mapped_column(JSON, default=list)          # e.g. successful_access, persistence
+    title: Mapped[str | None] = mapped_column(Text)
+    summary: Mapped[str | None] = mapped_column(Text)
+    score_reasons: Mapped[list] = mapped_column(JSON, default=list)  # explainability: why this score
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

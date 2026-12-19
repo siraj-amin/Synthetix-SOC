@@ -1,6 +1,7 @@
 """Synthetix-SOC engine API.
 
-Phase 3 scope: receive Wazuh alerts, store them, and let the dashboard and agents read them.
+Receives Wazuh alerts, stores them, and groups them into scored, explained incidents
+(Incident Builder) for the dashboard and the agents.
 
 Run locally:   uvicorn app.main:app --reload            (from the engine/ folder)
 API docs:      http://127.0.0.1:8000/docs
@@ -15,22 +16,40 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from pydantic import BaseModel
+
 from app import __version__
 from app.config import get_settings
+from app.correlation import STAGE_LABELS, assign_alert, rebuild_all, severity_at_least
 from app.db import make_session_factory
-from app.models import Alert
+from app.models import Alert, Incident
 from app.normalize import normalize_wazuh_alert
 
 log = logging.getLogger("synthetix.engine")
 
 SUMMARY_FIELDS = (
     "id", "wazuh_id", "timestamp", "agent_name", "rule_id", "rule_level", "rule_description",
-    "category", "src_ip", "dst_user", "mitre_ids", "mitre_techniques", "fim_path",
+    "category", "src_ip", "dst_user", "mitre_ids", "mitre_techniques", "fim_path", "incident_id",
 )
+INCIDENT_FIELDS = (
+    "id", "title", "severity", "risk_score", "status", "agent_name", "src_ip", "first_seen",
+    "last_seen", "alert_count", "max_level", "stages", "mitre_ids", "users", "flags",
+)
+VALID_STATUSES = {"open", "acknowledged", "resolved"}
+
+
+class IncidentUpdate(BaseModel):
+    status: str
 
 
 def _summary(a: Alert) -> dict[str, Any]:
     return {f: getattr(a, f) for f in SUMMARY_FIELDS}
+
+
+def _incident_summary(i: Incident) -> dict[str, Any]:
+    d = {f: getattr(i, f) for f in INCIDENT_FIELDS}
+    d["stage_labels"] = [STAGE_LABELS.get(s, s) for s in (i.stages or [])]
+    return d
 
 
 def _severity_band(level: int) -> str:
@@ -59,22 +78,22 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None)
         finally:
             db.close()
 
-    @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok", "version": __version__}
-
-    @app.post("/api/v1/alerts", status_code=201)
-    async def ingest_alert(
-        request: Request,
-        response: Response,
-        x_synthetix_token: str | None = Header(default=None),
-        db: Session = Depends(get_db),
-    ) -> dict[str, Any]:
+    def require_token(x_synthetix_token: str | None = Header(default=None)) -> None:
         if not token:
             raise HTTPException(503, "Ingest token not configured on the engine (SYNTHETIX_INGEST_TOKEN).")
         if not x_synthetix_token or not secrets.compare_digest(x_synthetix_token, token):
             raise HTTPException(401, "Invalid or missing X-Synthetix-Token header.")
 
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "version": __version__}
+
+    @app.post("/api/v1/alerts", status_code=201, dependencies=[Depends(require_token)])
+    async def ingest_alert(
+        request: Request,
+        response: Response,
+        db: Session = Depends(get_db),
+    ) -> dict[str, Any]:
         try:
             payload = await request.json()
         except ValueError:
@@ -93,9 +112,17 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None)
 
         alert = Alert(**fields)
         db.add(alert)
+        db.flush()
+        incident = assign_alert(db, alert)
         db.commit()
-        log.info("stored alert %s rule=%s level=%s", alert.id, alert.rule_id, alert.rule_level)
-        return {"status": "stored", "id": alert.id, "category": alert.category}
+        log.info("stored alert %s rule=%s level=%s incident=%s",
+                 alert.id, alert.rule_id, alert.rule_level, incident.id if incident else None)
+        return {
+            "status": "stored",
+            "id": alert.id,
+            "category": alert.category,
+            "incident_id": incident.id if incident else None,
+        }
 
     @app.get("/api/v1/alerts")
     def list_alerts(
@@ -130,14 +157,75 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None)
         )
         return detail
 
+    @app.get("/api/v1/incidents")
+    def list_incidents(
+        limit: int = Query(50, ge=1, le=500),
+        status: str | None = None,
+        min_severity: str = Query("low", pattern="^(low|medium|high|critical)$"),
+        db: Session = Depends(get_db),
+    ) -> list[dict[str, Any]]:
+        stmt = select(Incident)
+        if status:
+            stmt = stmt.where(Incident.status == status)
+        incidents = [i for i in db.scalars(stmt) if severity_at_least(i.severity, min_severity)]
+        incidents.sort(key=lambda i: (i.status == "resolved", -(i.risk_score or 0), -(i.id or 0)))
+        return [_incident_summary(i) for i in incidents[:limit]]
+
+    @app.get("/api/v1/incidents/{incident_id}")
+    def get_incident(incident_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+        inc = db.get(Incident, incident_id)
+        if not inc:
+            raise HTTPException(404, "Incident not found.")
+        alerts = db.scalars(
+            select(Alert).where(Alert.incident_id == inc.id).order_by(Alert.timestamp, Alert.id)
+        ).all()
+        rules = Counter((a.rule_id, a.rule_description, a.rule_level) for a in alerts)
+        detail = _incident_summary(inc)
+        detail.update(
+            summary=inc.summary,
+            score_reasons=inc.score_reasons,
+            categories=inc.categories,
+            rule_breakdown=[
+                {"rule_id": rid, "description": desc, "level": lvl, "count": n}
+                for (rid, desc, lvl), n in sorted(rules.items(), key=lambda kv: (-kv[0][2], -kv[1]))
+            ],
+            alerts=[_summary(a) for a in alerts[:200]],
+        )
+        return detail
+
+    @app.patch("/api/v1/incidents/{incident_id}", dependencies=[Depends(require_token)])
+    def update_incident(incident_id: int, body: IncidentUpdate, db: Session = Depends(get_db)) -> dict[str, Any]:
+        if body.status not in VALID_STATUSES:
+            raise HTTPException(422, f"status must be one of {sorted(VALID_STATUSES)}")
+        inc = db.get(Incident, incident_id)
+        if not inc:
+            raise HTTPException(404, "Incident not found.")
+        inc.status = body.status
+        db.commit()
+        return _incident_summary(inc)
+
+    @app.post("/api/v1/incidents/rebuild", dependencies=[Depends(require_token)])
+    def rebuild_incidents(db: Session = Depends(get_db)) -> dict[str, int]:
+        return {"incidents": rebuild_all(db)}
+
     @app.get("/api/v1/stats")
     def stats(db: Session = Depends(get_db)) -> dict[str, Any]:
         alerts = list(db.scalars(select(Alert)))
+        incidents = list(db.scalars(select(Incident)))
+        correlated = sum(1 for a in alerts if a.incident_id)
         return {
             "total": len(alerts),
             "by_category": dict(Counter(a.category for a in alerts)),
             "by_severity": dict(Counter(_severity_band(a.rule_level) for a in alerts)),
             "top_src_ips": Counter(a.src_ip for a in alerts if a.src_ip).most_common(5),
+            "incidents": {
+                "total": len(incidents),
+                "open": sum(1 for i in incidents if i.status != "resolved"),
+                "by_severity": dict(Counter(i.severity for i in incidents)),
+                "alerts_correlated": correlated,
+                # alert-fatigue metric: how many raw alerts an analyst no longer reads one by one
+                "alerts_per_incident": round(correlated / len(incidents), 1) if incidents else 0,
+            },
         }
 
     return app
