@@ -101,24 +101,38 @@ def _find_incident(db: Session, a: Alert, window: timedelta) -> Incident | None:
         .where(Incident.agent_name == a.agent_name, Incident.status != "resolved")
         .order_by(Incident.last_seen.desc())
     ).all()
+    in_window = []
     for inc in candidates:
         first, last = _utc(inc.first_seen), _utc(inc.last_seen)
         if first is None or last is None:
             continue
-        in_window = (first - window) <= ts <= (last + window)
-        if not in_window:
-            continue
-        if a.src_ip:
-            if inc.src_ip == a.src_ip:
-                return inc
-        else:
-            return inc  # host-local event: join the most recent active incident on this host
+        if (first - window) <= ts <= (last + window):
+            in_window.append(inc)
+
+    if not a.src_ip:
+        # host-local event (new account, file change, PAM line without IP):
+        # join the most recent active incident on this host
+        return in_window[0] if in_window else None
+
+    for inc in in_window:
+        if inc.src_ip == a.src_ip:
+            return inc
+    # Logs don't arrive in perfect order: IP-less lines (e.g. unix_chkpwd failures) can be
+    # recorded milliseconds before the sshd line that names the attacker. Adopt such an
+    # IP-less incident on the same host instead of splitting one attack into two incidents.
+    for inc in in_window:
+        if inc.src_ip is None:
+            inc.src_ip = a.src_ip
+            return inc
     return None
 
 
+NOISE_OPEN_THRESHOLD = 10
+
+
 def _starts_incident(a: Alert) -> bool:
-    """Low-value uncategorised alerts may join an incident but never open one on their own."""
-    return not (a.category == "other" and a.rule_level < 7)
+    """Uncategorised alerts may join an incident, but only open one if they are severe (level >= 10)."""
+    return not (a.category == "other" and a.rule_level < NOISE_OPEN_THRESHOLD)
 
 
 def assign_alert(db: Session, a: Alert, window: timedelta = DEFAULT_WINDOW) -> Incident | None:

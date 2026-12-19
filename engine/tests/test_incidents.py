@@ -126,9 +126,44 @@ def test_events_outside_window_start_a_new_incident(client):
 
 
 def test_low_uncategorised_noise_does_not_open_incidents(client):
-    r = post_all(client, [wazuh_alert("52002", 5, "Apparmor DENIED", ["apparmor"], "09:00:00", decoder="kernel")])
-    assert r[0]["incident_id"] is None
+    r = post_all(client, [
+        wazuh_alert("52002", 5, "Apparmor DENIED", ["apparmor"], "09:00:00", decoder="kernel"),
+        # seen on 19 Dec: Wazuh's own level-9 events on the SOC server during a restart
+        wazuh_alert("502", 9, "Wazuh server started.", ["ossec"], "09:00:01",
+                    agent="synthetix-soc-server", decoder="ossec"),
+    ])
+    assert [x["incident_id"] for x in r] == [None, None]
     assert client.get("/api/v1/incidents").json() == []
+
+
+def test_ipless_lines_logged_just_before_the_attacker_ip_are_merged(client):
+    """Seen on 19 Dec: two unix_chkpwd failures (no IP) logged 2 ms before the first sshd line."""
+    post_all(client, [
+        wazuh_alert("5557", 5, "unix_chkpwd: Password check failed.", ["pam", "authentication_failed"],
+                    "09:42:44", decoder="unix_chkpwd"),
+        wazuh_alert("5557", 5, "unix_chkpwd: Password check failed.", ["pam", "authentication_failed"],
+                    "09:42:44", decoder="unix_chkpwd"),
+        wazuh_alert("5760", 5, "sshd: authentication failed.", ["sshd", "authentication_failed"],
+                    "09:42:45", srcip=ATTACKER, dstuser="testuser"),
+        wazuh_alert("40112", 12, "Multiple authentication failures followed by a success.",
+                    ["syslog", "attacks"], "09:42:56", srcip=ATTACKER, dstuser="testuser"),
+    ])
+    incidents = client.get("/api/v1/incidents").json()
+    assert len(incidents) == 1
+    assert incidents[0]["alert_count"] == 4
+    assert incidents[0]["src_ip"] == ATTACKER
+    assert incidents[0]["title"] == "Brute-force login succeeded on victim-web from 192.168.56.1"
+
+
+def test_ipless_incident_is_not_merged_with_a_different_attacker_ip(client):
+    post_all(client, [
+        wazuh_alert("5760", 5, "sshd: authentication failed.", ["sshd"], "09:00:00", srcip=ATTACKER),
+        wazuh_alert("5557", 5, "unix_chkpwd: Password check failed.", ["pam"], "09:00:01", decoder="unix_chkpwd"),
+        wazuh_alert("5760", 5, "sshd: authentication failed.", ["sshd"], "09:00:02", srcip=OTHER_ATTACKER),
+    ])
+    incidents = client.get("/api/v1/incidents").json()
+    assert sorted(i["src_ip"] for i in incidents) == sorted([ATTACKER, OTHER_ATTACKER])
+    assert sorted(i["alert_count"] for i in incidents) == [1, 2]
 
 
 def test_resolved_incident_is_not_reused_and_status_update_needs_token(client):
