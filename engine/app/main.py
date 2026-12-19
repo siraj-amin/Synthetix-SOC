@@ -10,9 +10,11 @@ API docs:      http://127.0.0.1:8000/docs
 import logging
 import secrets
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -225,6 +227,13 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None)
                 "alerts_per_incident": round(correlated / len(incidents), 1) if incidents else 0,
             },
         }
+
+    # Serve the built React dashboard (repo-root/dist) if it exists, so one SSH tunnel to
+    # port 8000 gives both the UI and its same-origin API. Mounted last, so /api and /docs win.
+    dist = Path(__file__).resolve().parents[2] / "dist"
+    if dist.is_dir():
+        app.mount("/", StaticFiles(directory=str(dist), html=True), name="dashboard")
+        log.info("serving dashboard from %s", dist)
 
     return app
 
