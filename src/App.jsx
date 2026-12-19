@@ -1,5 +1,13 @@
 import { useState, useEffect } from "react";
-import { fetchDashboard, fetchIncidentDetail } from "./api";
+import { fetchDashboard, fetchIncidentDetail, fetchActions } from "./api";
+
+const ASSESSMENT_CONFIG = {
+  true_positive:        { color:"#EF4444", label:"True Positive" },
+  likely_true_positive: { color:"#F97316", label:"Likely True Positive" },
+  needs_review:         { color:"#F59E0B", label:"Needs Review" },
+  likely_benign:        { color:"#10B981", label:"Likely Benign" },
+};
+const RISK_COLOR = { low:"#10B981", medium:"#F59E0B", high:"#EF4444" };
 
 const AGENTS = [
   { id: "detection", label: "Detection Agent", icon: "ti-radar", color: "#1A56DB", bg: "rgba(26,86,219,0.12)", border: "rgba(26,86,219,0.35)", role: "Anomaly Identification", desc: "Isolation Forest · LSTM · ChromaDB RAG" },
@@ -127,6 +135,7 @@ export default function SynthetixSOC() {
   const [selectedInc, setSelectedInc] = useState(INCIDENTS_SEED[0]);
   const [dataSource, setDataSource] = useState("demo");   // "demo" | "live"
   const [engineStats, setEngineStats] = useState(null);
+  const [liveActions, setLiveActions] = useState(null);
   const [xaiDetail, setXaiDetail]   = useState(null);
   const [demoStats, setDemoStats]   = useState({ alerts:47, blocked:12, investigated:31, mttd:8.3 });
 
@@ -159,6 +168,7 @@ export default function SynthetixSOC() {
           setDataSource("live");
           setSelectedInc(prev => live.find(i => i.id === prev?.id) || live[0]);
         }
+        try { setLiveActions(await fetchActions()); } catch { /* ignore */ }
       } catch {
         /* engine unreachable (e.g. on Vercel) — stay on demo data */
       }
@@ -465,12 +475,51 @@ export default function SynthetixSOC() {
                     <div style={{ fontSize:18, fontWeight:800, color:"#8B5CF6", fontFamily:"monospace" }}>{selectedInc.mitre}</div>
                   </div>
                 </div>
-                <div style={{ fontSize:10, color:"#67E8F9", fontWeight:700, marginBottom:6 }}>Why was this flagged?</div>
-                <div style={{ fontSize:12, color:"#9DB0D8", lineHeight:1.75, background:"rgba(6,182,212,0.05)", border:"1px solid rgba(6,182,212,0.15)", borderRadius:8, padding:12 }}>
-                  {selectedInc._live
-                    ? (xaiDetail?.summary || "Loading incident summary from the engine…")
-                    : `"${selectedInc.host} was flagged because it exhibited ${selectedInc.type} behavior (MITRE ${selectedInc.mitre}) with ${selectedInc.confidence}% confidence. The anomaly score of ${selectedInc.score}/100 exceeded the Zone ${selectedInc.zone} threshold. This matches the lateral movement pattern seen in 2 prior incidents. Action taken: host ${statusConf(selectedInc.status).label.toLowerCase()} — executed within Zone ${selectedInc.zone} governance policy."`}
-                </div>
+                {(() => {
+                  const investigation = selectedInc._live ? xaiDetail?.investigation : null;
+                  const assess = investigation?.assessment && ASSESSMENT_CONFIG[investigation.assessment];
+                  const providerLabel = investigation?.provider
+                    ? (investigation.provider.startsWith("template") ? "rule-based assessment" : `LLM · ${investigation.provider}`)
+                    : null;
+                  return (
+                    <>
+                      <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:6 }}>
+                        <span style={{ fontSize:10, color:"#67E8F9", fontWeight:700 }}>
+                          {investigation ? "Investigation Agent assessment" : "Why was this flagged?"}
+                        </span>
+                        {assess && <span style={{ fontSize:10, padding:"2px 8px", borderRadius:8, background:assess.color+"22", border:`1px solid ${assess.color}66`, color:assess.color, fontWeight:700 }}>{assess.label}</span>}
+                        {providerLabel && <span style={{ fontSize:9, color:"#5A6E8A", marginLeft:"auto" }}>{providerLabel}</span>}
+                      </div>
+                      <div style={{ fontSize:12, color:"#9DB0D8", lineHeight:1.75, background:"rgba(6,182,212,0.05)", border:"1px solid rgba(6,182,212,0.15)", borderRadius:8, padding:12 }}>
+                        {selectedInc._live
+                          ? (investigation?.analysis || xaiDetail?.summary || "Loading analysis from the engine…")
+                          : `"${selectedInc.host} was flagged because it exhibited ${selectedInc.type} behavior (MITRE ${selectedInc.mitre}) with ${selectedInc.confidence}% confidence. The anomaly score of ${selectedInc.score}/100 exceeded the Zone ${selectedInc.zone} threshold. This matches the lateral movement pattern seen in 2 prior incidents. Action taken: host ${statusConf(selectedInc.status).label.toLowerCase()} — executed within Zone ${selectedInc.zone} governance policy."`}
+                      </div>
+                    </>
+                  );
+                })()}
+                {selectedInc._live && xaiDetail?.investigation?.recommended_actions?.length > 0 && (
+                  <div style={{ marginTop:12 }}>
+                    <div style={{ fontSize:10, color:"#67E8F9", fontWeight:700, marginBottom:6 }}>Recommended Response Actions</div>
+                    <div style={{ display:"flex", flexDirection:"column", gap:6 }}>
+                      {xaiDetail.investigation.recommended_actions.map((a,i) => {
+                        const rc = RISK_COLOR[a.risk] || "#F59E0B";
+                        return (
+                          <div key={i} style={{ display:"flex", alignItems:"flex-start", gap:8, padding:"8px 10px", borderRadius:8, background:"rgba(255,255,255,0.03)", border:"1px solid rgba(100,140,255,0.15)" }}>
+                            <span style={{ fontSize:10, fontFamily:"monospace", fontWeight:700, color:rc, padding:"2px 6px", borderRadius:6, background:rc+"1A", border:`1px solid ${rc}44`, flexShrink:0, whiteSpace:"nowrap" }}>{a.action}</span>
+                            <div style={{ flex:1, minWidth:0 }}>
+                              <div style={{ fontSize:11, color:"#C8D8FF", fontWeight:600 }}>{a.target}</div>
+                              <div style={{ fontSize:10.5, color:"#7A90B8", lineHeight:1.5 }}>{a.rationale}</div>
+                            </div>
+                            <span style={{ fontSize:9, color:a.requires_approval ? "#FCD34D" : "#6EE7B7", flexShrink:0, whiteSpace:"nowrap" }}>
+                              {a.requires_approval ? "needs approval" : "auto"}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 <div style={{ display:"flex", gap:8, marginTop:10, flexWrap:"wrap" }}>
                   <span style={{ fontSize:10, padding:"3px 10px", borderRadius:8, background:"rgba(16,185,129,0.15)", border:"1px solid rgba(16,185,129,0.3)", color:"#6EE7B7" }}>✓ Zone {selectedInc.zone}</span>
                   <span style={{ fontSize:10, padding:"3px 10px", borderRadius:8, background:"rgba(245,158,11,0.15)", border:"1px solid rgba(245,158,11,0.3)", color:"#FCD34D" }}>↩ Rollback Available</span>
@@ -548,22 +597,49 @@ export default function SynthetixSOC() {
             <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:14 }}>
               <div style={{ background:"rgba(255,255,255,0.03)", border:"1px solid rgba(100,140,255,0.18)", borderRadius:10, padding:16 }}>
                 <div style={{ fontSize:10, color:"#8899CC", textTransform:"uppercase", letterSpacing:1, marginBottom:12 }}>Pending Human Approval</div>
-                {[
-                  { action:"Isolate ws-hr-11",    risk:34, type:"Host Isolation" },
-                  { action:"Block 192.168.1.45",  risk:22, type:"IP Block" },
-                ].map((item,i) => (
-                  <div key={i} style={{ padding:"10px 12px", borderRadius:8, border:"1px solid rgba(245,158,11,0.3)", background:"rgba(245,158,11,0.07)", marginBottom:8, display:"flex", alignItems:"center", gap:12 }}>
-                    <div style={{ flex:1 }}>
-                      <div style={{ fontSize:12, fontWeight:600, color:"#C8D8FF", marginBottom:2 }}>{item.action}</div>
-                      <div style={{ fontSize:11, color:"#5A6E8A" }}>{item.type} · Risk {item.risk}/100</div>
+                {(() => {
+                  const liveQueue = dataSource === "live" && liveActions
+                    ? liveActions.filter(a => a.requires_approval)
+                    : null;
+                  if (liveQueue) {
+                    if (!liveQueue.length) return <div style={{ fontSize:12, color:"#5A6E8A" }}>No actions awaiting approval.</div>;
+                    return liveQueue.slice(0,8).map((item,i) => {
+                      const rc = RISK_COLOR[item.risk] || "#F59E0B";
+                      return (
+                        <div key={i} style={{ padding:"10px 12px", borderRadius:8, border:"1px solid rgba(245,158,11,0.3)", background:"rgba(245,158,11,0.07)", marginBottom:8, display:"flex", alignItems:"center", gap:12 }}>
+                          <div style={{ flex:1, minWidth:0 }}>
+                            <div style={{ fontSize:12, fontWeight:600, color:"#C8D8FF", marginBottom:2 }}>
+                              <span style={{ fontFamily:"monospace", color:rc }}>{item.action}</span> · {item.target}
+                            </div>
+                            <div style={{ fontSize:11, color:"#5A6E8A", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>INC-{String(item.incident_id).padStart(4,"0")} · {item.risk} risk</div>
+                          </div>
+                          <div style={{ display:"flex", gap:6 }}>
+                            <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(16,185,129,0.5)", background:"rgba(16,185,129,0.15)", color:"#6EE7B7", cursor:"pointer", fontFamily:"inherit" }}>Approve</button>
+                            <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(239,68,68,0.5)", background:"rgba(239,68,68,0.15)", color:"#FCA5A5", cursor:"pointer", fontFamily:"inherit" }}>Reject</button>
+                          </div>
+                        </div>
+                      );
+                    });
+                  }
+                  return [
+                    { action:"Isolate ws-hr-11",    risk:34, type:"Host Isolation" },
+                    { action:"Block 192.168.1.45",  risk:22, type:"IP Block" },
+                  ].map((item,i) => (
+                    <div key={i} style={{ padding:"10px 12px", borderRadius:8, border:"1px solid rgba(245,158,11,0.3)", background:"rgba(245,158,11,0.07)", marginBottom:8, display:"flex", alignItems:"center", gap:12 }}>
+                      <div style={{ flex:1 }}>
+                        <div style={{ fontSize:12, fontWeight:600, color:"#C8D8FF", marginBottom:2 }}>{item.action}</div>
+                        <div style={{ fontSize:11, color:"#5A6E8A" }}>{item.type} · Risk {item.risk}/100</div>
+                      </div>
+                      <div style={{ display:"flex", gap:6 }}>
+                        <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(16,185,129,0.5)", background:"rgba(16,185,129,0.15)", color:"#6EE7B7", cursor:"pointer", fontFamily:"inherit" }}>Approve</button>
+                        <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(239,68,68,0.5)", background:"rgba(239,68,68,0.15)", color:"#FCA5A5", cursor:"pointer", fontFamily:"inherit" }}>Reject</button>
+                      </div>
                     </div>
-                    <div style={{ display:"flex", gap:6 }}>
-                      <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(16,185,129,0.5)", background:"rgba(16,185,129,0.15)", color:"#6EE7B7", cursor:"pointer", fontFamily:"inherit" }}>Approve</button>
-                      <button style={{ fontSize:10, padding:"4px 10px", borderRadius:6, border:"1px solid rgba(239,68,68,0.5)", background:"rgba(239,68,68,0.15)", color:"#FCA5A5", cursor:"pointer", fontFamily:"inherit" }}>Reject</button>
-                    </div>
-                  </div>
-                ))}
-                <div style={{ fontSize:10, color:"#5A6E8A", marginTop:6, fontStyle:"italic" }}>Wired to the Response Agent in a later phase.</div>
+                  ));
+                })()}
+                <div style={{ fontSize:10, color:"#5A6E8A", marginTop:6, fontStyle:"italic" }}>
+                  {dataSource === "live" ? "Recommended by the Investigation Agent. Execution by the Response Agent is a later phase." : "Wired to the Response Agent in a later phase."}
+                </div>
               </div>
               <div style={{ background:"rgba(255,255,255,0.03)", border:"1px solid rgba(100,140,255,0.18)", borderRadius:10, padding:16 }}>
                 <div style={{ fontSize:10, color:"#8899CC", textTransform:"uppercase", letterSpacing:1, marginBottom:12 }}>Audit Log (Immutable)</div>

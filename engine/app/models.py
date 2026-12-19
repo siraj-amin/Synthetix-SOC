@@ -77,5 +77,14 @@ class Incident(Base):
     score_reasons: Mapped[list] = mapped_column(JSON, default=list)  # explainability: why this score
     rule_counts: Mapped[dict] = mapped_column(JSON, default=dict)    # "rule_id|level|description" -> count
 
+    # Investigation Agent output (v0.3.0)
+    assessment: Mapped[str | None] = mapped_column(String(32))       # true_positive | needs_review | ...
+    confidence: Mapped[int | None] = mapped_column(Integer)         # 0-100
+    analysis: Mapped[str | None] = mapped_column(Text)             # analyst-style narrative
+    recommended_actions: Mapped[list] = mapped_column(JSON, default=list)
+    investigated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    llm_provider: Mapped[str | None] = mapped_column(String(64))
+    llm_model: Mapped[str | None] = mapped_column(String(128))
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)

@@ -31,7 +31,8 @@ export function mapIncident(e) {
     host: e.agent_name || "—",
     srcIp: e.src_ip || null,
     score: Math.round(e.risk_score || 0),
-    confidence: null, // set by the Investigation Agent (later phase)
+    confidence: e.confidence ?? null, // set by the Investigation Agent
+    assessment: e.assessment ?? null,
     mitre: (e.mitre_ids && e.mitre_ids[0]) || "—",
     mitreCount: (e.mitre_ids || []).length,
     status: (e.status || "open").toUpperCase(),
@@ -59,4 +60,8 @@ export async function fetchDashboard() {
 
 export async function fetchIncidentDetail(id) {
   return getJSON("/api/v1/incidents/" + id);
+}
+
+export async function fetchActions() {
+  return getJSON("/api/v1/actions");
 }

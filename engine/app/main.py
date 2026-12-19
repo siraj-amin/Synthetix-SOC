@@ -24,6 +24,7 @@ from app import __version__
 from app.config import get_settings
 from app.correlation import STAGE_LABELS, assign_alert, rebuild_all, severity_at_least, top_rules
 from app.db import make_session_factory
+from app.investigation import investigate
 from app.models import Alert, Incident
 from app.normalize import normalize_wazuh_alert
 
@@ -36,8 +37,19 @@ SUMMARY_FIELDS = (
 INCIDENT_FIELDS = (
     "id", "title", "severity", "risk_score", "status", "agent_name", "src_ip", "first_seen",
     "last_seen", "alert_count", "max_level", "stages", "mitre_ids", "users", "flags",
+    "assessment", "confidence", "investigated_at",
 )
 VALID_STATUSES = {"open", "acknowledged", "resolved"}
+
+
+def _store_investigation(inc: Incident, result: dict) -> None:
+    inc.assessment = result["assessment"]
+    inc.confidence = result["confidence"]
+    inc.analysis = result["analysis"]
+    inc.recommended_actions = result["recommended_actions"]
+    inc.investigated_at = result["investigated_at"]
+    inc.llm_provider = result["provider"]
+    inc.llm_model = result["model"]
 
 
 class IncidentUpdate(BaseModel):
@@ -65,8 +77,9 @@ def _severity_band(level: int) -> str:
     return "low"
 
 
-def create_app(database_url: str | None = None, ingest_token: str | None = None) -> FastAPI:
-    settings = get_settings()
+def create_app(database_url: str | None = None, ingest_token: str | None = None,
+               settings=None) -> FastAPI:
+    settings = settings or get_settings()
     db_url = database_url or settings.database_url
     token = settings.ingest_token if ingest_token is None else ingest_token
     session_factory = make_session_factory(db_url)
@@ -116,6 +129,17 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None)
         db.add(alert)
         db.flush()
         incident = assign_alert(db, alert)
+        # Auto-investigate high/critical incidents. The template provider is free, so it can
+        # refresh every time; a paid LLM runs only once per incident to avoid flood costs.
+        should_investigate = (
+            incident and settings.auto_investigate and incident.severity in {"high", "critical"}
+            and (settings.llm_provider == "template" or incident.investigated_at is None)
+        )
+        if should_investigate:
+            try:
+                _store_investigation(incident, investigate(incident, settings))
+            except Exception:  # noqa: BLE001 - ingestion must never fail because of investigation
+                log.exception("auto-investigation failed for incident %s", incident.id)
         db.commit()
         log.info("stored alert %s rule=%s level=%s incident=%s",
                  alert.id, alert.rule_id, alert.rule_level, incident.id if incident else None)
@@ -190,8 +214,50 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None)
             categories=inc.categories,
             rule_breakdown=top_rules(inc),
             alerts=[_summary(a) for a in alerts],
+            investigation={
+                "assessment": inc.assessment,
+                "confidence": inc.confidence,
+                "analysis": inc.analysis,
+                "recommended_actions": inc.recommended_actions or [],
+                "investigated_at": inc.investigated_at,
+                "provider": inc.llm_provider,
+                "model": inc.llm_model,
+            } if inc.investigated_at else None,
         )
         return detail
+
+    @app.post("/api/v1/incidents/{incident_id}/investigate", dependencies=[Depends(require_token)])
+    def run_investigation(incident_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+        inc = db.get(Incident, incident_id)
+        if not inc:
+            raise HTTPException(404, "Incident not found.")
+        _store_investigation(inc, investigate(inc, settings))
+        db.commit()
+        return {
+            "id": inc.id,
+            "assessment": inc.assessment,
+            "confidence": inc.confidence,
+            "analysis": inc.analysis,
+            "recommended_actions": inc.recommended_actions,
+            "provider": inc.llm_provider,
+            "model": inc.llm_model,
+        }
+
+    @app.get("/api/v1/actions")
+    def pending_actions(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+        """Recommended actions from open, investigated incidents — feeds the Governance tab."""
+        out = []
+        stmt = select(Incident).where(Incident.status != "resolved", Incident.investigated_at.isnot(None))
+        for inc in db.scalars(stmt):
+            for a in (inc.recommended_actions or []):
+                out.append({
+                    "incident_id": inc.id,
+                    "incident_title": inc.title,
+                    "severity": inc.severity,
+                    **a,
+                })
+        out.sort(key=lambda a: (not a.get("requires_approval"), a.get("risk") != "high"))
+        return out
 
     @app.patch("/api/v1/incidents/{incident_id}", dependencies=[Depends(require_token)])
     def update_incident(incident_id: int, body: IncidentUpdate, db: Session = Depends(get_db)) -> dict[str, Any]:

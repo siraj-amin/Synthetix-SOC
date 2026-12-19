@@ -73,6 +73,8 @@ python ../scripts/send_sample.py --token dev-token
 | GET | `/api/v1/incidents/{id}` | One incident: title, summary, kill-chain stages, risk score **with reasons**, rule breakdown, alerts |
 | PATCH | `/api/v1/incidents/{id}` | Change status: `open` / `acknowledged` / `resolved` (token required) |
 | POST | `/api/v1/incidents/rebuild` | Re-correlate all stored alerts (token required) |
+| POST | `/api/v1/incidents/{id}/investigate` | Run the Investigation Agent on an incident (token required) |
+| GET | `/api/v1/actions` | Recommended response actions from open, investigated incidents (Governance feed) |
 
 Categories assigned on ingest: `authentication`, `web`, `account_change`, `file_integrity`, `other`.
 
@@ -90,6 +92,23 @@ Every ingested alert is attached to an incident (`engine/app/correlation.py`):
 
 Lab result: the 19 Dec attack (recon → SQLi → brute force → backdoor sudo account → defacement) is **one critical
 incident (score 100)** instead of dozens of separate Wazuh alerts.
+
+## Investigation Agent (v0.3)
+
+Assesses an incident and produces an analyst-style write-up, a confidence score, and recommended
+response actions (`engine/app/investigation.py`). It is **pluggable** (`engine/app/llm.py`):
+
+- `SYNTHETIX_LLM_PROVIDER=template` (default): deterministic, rule-based — no LLM, no setup, reproducible.
+- `=openai`: any OpenAI-compatible API (Groq free tier, OpenRouter, OpenAI, local llama.cpp).
+- `=ollama`: a local Ollama model.
+
+Whatever the provider, the output has the same shape: `assessment` (true_positive / likely_true_positive /
+needs_review / likely_benign), `confidence` (0–100), `analysis`, and `recommended_actions` from a fixed
+vocabulary (`block_ip`, `disable_user`, `remove_from_sudo`, `isolate_host`, `restore_file`,
+`take_webpage_offline`, `enable_waf`, `force_password_reset`, `review_account`, `monitor`), each with a
+risk level and an approval flag. Destructive actions always require approval; the LLM path validates and
+sanitises the model's output and falls back to the deterministic actions as a safety floor. With
+`SYNTHETIX_AUTO_INVESTIGATE=true`, high/critical incidents are investigated automatically on ingest.
 
 ## Security notes
 

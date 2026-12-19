@@ -19,6 +19,18 @@ def _migrate(engine) -> None:
     if "rule_counts" not in inc_columns:  # added in v0.2.2 (incremental incident updates)
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE incidents ADD COLUMN rule_counts JSON"))
+    if "assessment" not in inc_columns:  # added in v0.3.0 (Investigation Agent)
+        with engine.begin() as conn:
+            for ddl in (
+                "ALTER TABLE incidents ADD COLUMN assessment VARCHAR(32)",
+                "ALTER TABLE incidents ADD COLUMN confidence INTEGER",
+                "ALTER TABLE incidents ADD COLUMN analysis TEXT",
+                "ALTER TABLE incidents ADD COLUMN recommended_actions JSON",
+                "ALTER TABLE incidents ADD COLUMN investigated_at TIMESTAMP",
+                "ALTER TABLE incidents ADD COLUMN llm_provider VARCHAR(64)",
+                "ALTER TABLE incidents ADD COLUMN llm_model VARCHAR(128)",
+            ):
+                conn.execute(text(ddl))
 
 
 def make_session_factory(database_url: str) -> sessionmaker:
