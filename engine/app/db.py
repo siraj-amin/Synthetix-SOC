@@ -15,6 +15,10 @@ def _migrate(engine) -> None:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE alerts ADD COLUMN incident_id INTEGER REFERENCES incidents(id)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_alerts_incident_id ON alerts (incident_id)"))
+    inc_columns = {c["name"] for c in inspect(engine).get_columns("incidents")}
+    if "rule_counts" not in inc_columns:  # added in v0.2.2 (incremental incident updates)
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE incidents ADD COLUMN rule_counts JSON"))
 
 
 def make_session_factory(database_url: str) -> sessionmaker:

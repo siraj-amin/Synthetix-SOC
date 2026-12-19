@@ -207,3 +207,37 @@ def test_migration_adds_incident_column_to_v01_database(tmp_path):
     factory = make_session_factory(f"sqlite:///{db_file}")
     cols = {c["name"] for c in inspect(factory.kw["bind"]).get_columns("alerts")}
     assert "incident_id" in cols
+
+
+def test_incremental_aggregates_match_full_recompute(client, tmp_path):
+    from app.correlation import recompute_incident
+    from app.models import Incident
+
+    post_all(client, lab_kill_chain())
+    incremental = client.get("/api/v1/incidents/1").json()
+
+    factory = make_session_factory(f"sqlite:///{tmp_path / 'test.db'}")
+    with factory() as db:
+        inc = db.get(Incident, 1)
+        recompute_incident(db, inc)
+        db.commit()
+    full = client.get("/api/v1/incidents/1").json()
+    for field in ("alert_count", "max_level", "stages", "flags", "mitre_ids", "users",
+                  "risk_score", "severity", "title", "summary", "rule_breakdown"):
+        assert incremental[field] == full[field], field
+
+
+def test_incident_from_older_version_is_rebuilt_once_then_updated(client, tmp_path):
+    from app.models import Incident
+
+    post_all(client, lab_kill_chain()[:12])  # recon + SQLi
+    factory = make_session_factory(f"sqlite:///{tmp_path / 'test.db'}")
+    with factory() as db:  # simulate an incident written by v0.2.1 (no rule_counts)
+        inc = db.get(Incident, 1)
+        inc.rule_counts = None
+        db.commit()
+    post_all(client, lab_kill_chain()[12:])
+    inc = client.get("/api/v1/incidents/1").json()
+    assert inc["alert_count"] == 23
+    assert sum(r["count"] for r in inc["rule_breakdown"]) == 23
+    assert inc["severity"] == "critical"

@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from app import __version__
 from app.config import get_settings
-from app.correlation import STAGE_LABELS, assign_alert, rebuild_all, severity_at_least
+from app.correlation import STAGE_LABELS, assign_alert, rebuild_all, severity_at_least, top_rules
 from app.db import make_session_factory
 from app.models import Alert, Incident
 from app.normalize import normalize_wazuh_alert
@@ -176,20 +176,18 @@ def create_app(database_url: str | None = None, ingest_token: str | None = None)
         inc = db.get(Incident, incident_id)
         if not inc:
             raise HTTPException(404, "Incident not found.")
+        # The most important alerts first (highest level), capped so huge incidents stay fast.
         alerts = db.scalars(
-            select(Alert).where(Alert.incident_id == inc.id).order_by(Alert.timestamp, Alert.id)
+            select(Alert).where(Alert.incident_id == inc.id)
+            .order_by(Alert.rule_level.desc(), Alert.timestamp, Alert.id).limit(200)
         ).all()
-        rules = Counter((a.rule_id, a.rule_description, a.rule_level) for a in alerts)
         detail = _incident_summary(inc)
         detail.update(
             summary=inc.summary,
             score_reasons=inc.score_reasons,
             categories=inc.categories,
-            rule_breakdown=[
-                {"rule_id": rid, "description": desc, "level": lvl, "count": n}
-                for (rid, desc, lvl), n in sorted(rules.items(), key=lambda kv: (-kv[0][2], -kv[1]))
-            ],
-            alerts=[_summary(a) for a in alerts[:200]],
+            rule_breakdown=top_rules(inc),
+            alerts=[_summary(a) for a in alerts],
         )
         return detail
 

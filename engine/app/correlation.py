@@ -11,7 +11,6 @@ This is the deterministic first layer of the Investigation pipeline:
 The LLM Investigation Agent (later phase) builds on top of these incidents.
 """
 
-from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -136,16 +135,19 @@ def _starts_incident(a: Alert) -> bool:
 
 
 def assign_alert(db: Session, a: Alert, window: timedelta = DEFAULT_WINDOW) -> Incident | None:
+    """Attach one alert to an incident and update that incident incrementally (O(1) per alert)."""
     inc = _find_incident(db, a, window)
     if inc is None:
         if not _starts_incident(a):
             return None
-        inc = Incident(agent_name=a.agent_name, src_ip=a.src_ip, status="open")
+        inc = Incident(agent_name=a.agent_name, src_ip=a.src_ip, status="open", alert_count=0, rule_counts={})
         db.add(inc)
         db.flush()  # get inc.id
+    elif inc.rule_counts is None and inc.alert_count:
+        recompute_incident(db, inc)  # incident created by v0.2.0/0.2.1: rebuild its aggregates once
     a.incident_id = inc.id
+    apply_alert(inc, a)
     db.flush()
-    recompute_incident(db, inc)
     return inc
 
 
@@ -235,52 +237,85 @@ def _title(agent: str | None, src_ip: str | None, stages: list[str], flags: set[
     return f"{title}{where}{origin}"
 
 
+def _alert_flags(a: Alert) -> set[str]:
+    flags: set[str] = set()
+    if a.rule_id in AUTH_SUCCESS_AFTER_FAILURES or a.rule_id in WEB_ATTACK_SUCCESS:
+        flags.add("successful_access")
+    if a.category == "account_change":
+        flags.add("persistence")
+        if a.rule_id in SUDO_GROUP_ADD or "sudo" in (a.rule_description or "").lower():
+            flags.add("privilege_escalation")
+    if a.category == "file_integrity" and (a.fim_path or "").startswith("/var/www"):
+        flags.add("web_content_modified")
+    return flags
+
+
+def _rule_key(a: Alert) -> str:
+    return f"{a.rule_id}|{a.rule_level}|{a.rule_description or ''}"
+
+
+def apply_alert(inc: Incident, a: Alert) -> None:
+    """Fold one alert into the incident's aggregates without re-reading its other alerts.
+
+    JSON columns are always re-assigned (never mutated in place) so SQLAlchemy saves them.
+    """
+    ts = _alert_time(a)
+    first, last = _utc(inc.first_seen), _utc(inc.last_seen)
+    inc.first_seen = ts if first is None or ts < first else first
+    inc.last_seen = ts if last is None or ts > last else last
+    inc.alert_count = (inc.alert_count or 0) + 1
+    inc.max_level = max(inc.max_level or 0, a.rule_level)
+    inc.stages = sorted(set(inc.stages or []) | classify_stages(a), key=STAGE_ORDER.index)
+    inc.categories = sorted(set(inc.categories or []) | {a.category})
+    inc.mitre_ids = sorted(set(inc.mitre_ids or []) | set(a.mitre_ids or []))
+    if a.dst_user:
+        inc.users = sorted(set(inc.users or []) | {a.dst_user})
+    inc.flags = sorted(set(inc.flags or []) | _alert_flags(a))
+    counts = dict(inc.rule_counts or {})
+    key = _rule_key(a)
+    counts[key] = counts.get(key, 0) + 1
+    inc.rule_counts = counts
+    _refresh_derived(inc)
+
+
+def _refresh_derived(inc: Incident) -> None:
+    flags = set(inc.flags or [])
+    stages = list(inc.stages or [])
+    inc.risk_score, inc.score_reasons = score_incident(inc.max_level or 0, stages, flags, inc.alert_count or 0)
+    inc.severity = _severity(inc.risk_score)
+    inc.title = _title(inc.agent_name, inc.src_ip, stages, flags)
+    inc.summary = _summary(inc)
+
+
 def recompute_incident(db: Session, inc: Incident) -> None:
+    """Full rebuild of one incident's aggregates from its stored alerts (used for upgrades)."""
     alerts = sorted(
         db.scalars(select(Alert).where(Alert.incident_id == inc.id)).all(),
         key=lambda x: (_alert_time(x), x.id),
     )
-    if not alerts:
-        return
-
-    stage_first_seen: dict[str, datetime] = {}
-    flags: set[str] = set()
+    inc.first_seen = inc.last_seen = None
+    inc.alert_count = inc.max_level = 0
+    inc.stages, inc.categories, inc.mitre_ids, inc.users, inc.flags = [], [], [], [], []
+    inc.rule_counts = {}
     for a in alerts:
-        for st in classify_stages(a):
-            stage_first_seen.setdefault(st, _alert_time(a))
-        if a.rule_id in AUTH_SUCCESS_AFTER_FAILURES or a.rule_id in WEB_ATTACK_SUCCESS:
-            flags.add("successful_access")
-        if a.category == "account_change":
-            flags.add("persistence")
-            if a.rule_id in SUDO_GROUP_ADD or "sudo" in (a.rule_description or "").lower():
-                flags.add("privilege_escalation")
-        if a.category == "file_integrity" and (a.fim_path or "").startswith("/var/www"):
-            flags.add("web_content_modified")
-
-    # kill-chain order, ties broken by when each stage first appeared
-    stages = sorted(stage_first_seen, key=lambda s: (STAGE_ORDER.index(s), stage_first_seen[s]))
-
-    inc.first_seen = _alert_time(alerts[0])
-    inc.last_seen = _alert_time(alerts[-1])
-    inc.alert_count = len(alerts)
-    inc.max_level = max(a.rule_level for a in alerts)
-    inc.stages = stages
-    inc.categories = sorted({a.category for a in alerts})
-    inc.mitre_ids = sorted({m for a in alerts for m in (a.mitre_ids or [])})
-    inc.users = sorted({a.dst_user for a in alerts if a.dst_user})
-    inc.flags = sorted(flags)
-    inc.risk_score, inc.score_reasons = score_incident(inc.max_level, stages, flags, len(alerts))
-    inc.severity = _severity(inc.risk_score)
-    inc.title = _title(inc.agent_name, inc.src_ip, stages, flags)
-    inc.summary = _summary(inc, alerts)
+        apply_alert(inc, a)
 
 
-def _summary(inc: Incident, alerts: list[Alert]) -> str:
+def top_rules(inc: Incident, limit: int | None = None) -> list[dict]:
+    rows = []
+    for key, n in (inc.rule_counts or {}).items():
+        rid, lvl, desc = key.split("|", 2)
+        rows.append({"rule_id": rid, "description": desc, "level": int(lvl), "count": n})
+    rows.sort(key=lambda r: (-r["level"], -r["count"]))
+    return rows[:limit] if limit else rows
+
+
+def _summary(inc: Incident) -> str:
     span = f"{inc.first_seen:%Y-%m-%d %H:%M}–{inc.last_seen:%H:%M} UTC"
     chain = " → ".join(STAGE_LABELS[s] for s in inc.stages) or "unclassified"
-    key = Counter((a.rule_id, a.rule_description, a.rule_level) for a in alerts)
-    top = sorted(key.items(), key=lambda kv: (-kv[0][2], -kv[1]))[:4]
-    events = "; ".join(f"{desc} ×{n} (rule {rid}, L{lvl})" for (rid, desc, lvl), n in top)
+    events = "; ".join(
+        f"{r['description']} ×{r['count']} (rule {r['rule_id']}, L{r['level']})" for r in top_rules(inc, 4)
+    )
     who = f" Accounts involved: {', '.join(inc.users)}." if inc.users else ""
     src = f" from {inc.src_ip}" if inc.src_ip else ""
     return (

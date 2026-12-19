@@ -75,6 +75,7 @@ class Incident(Base):
     title: Mapped[str | None] = mapped_column(Text)
     summary: Mapped[str | None] = mapped_column(Text)
     score_reasons: Mapped[list] = mapped_column(JSON, default=list)  # explainability: why this score
+    rule_counts: Mapped[dict] = mapped_column(JSON, default=dict)    # "rule_id|level|description" -> count
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
